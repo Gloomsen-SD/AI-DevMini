@@ -19,10 +19,7 @@ Plans tasks, writes/edits code, reviews changes, and runs optional remote tests 
 ### Plan review
 ![Plan review with editable tasks and test command](docs/screenshots/plan-review.png)
 
-### Live LLM output
-![Running project with role status, tasks and live output](docs/screenshots/live-output.png)
-
-### Project view, files and snapshots
+### Live LLM output Project view, files and snapshots
 ![Finished project with file tree, snapshots and change request](docs/screenshots/project-snapshots.png)
 
 ### Settings
