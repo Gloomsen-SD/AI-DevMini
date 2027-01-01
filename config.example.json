@@ -1,0 +1,33 @@
+{
+  "endpoints": [
+    {
+      "name": "GPU",
+      "url": "http://127.0.0.1:1234/v1",
+      "roles": "coder",
+      "models": "",
+      "chars": 24000,
+      "timeout": 900,
+      "reasoning": ""
+    },
+    {
+      "name": "CPU",
+      "url": "http://127.0.0.1:1234/v1",
+      "roles": "planner,reviewer",
+      "models": "",
+      "chars": 40000,
+      "timeout": 900,
+      "reasoning": ""
+    }
+  ],
+  "hosts": [
+    {
+      "name": "Test machine",
+      "host": "sandbox.example.local",
+      "user": "devmini",
+      "port": 22
+    }
+  ],
+  "max_fixes": 5,
+  "max_tasks": 6,
+  "strict_roles": false
+}
