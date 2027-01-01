@@ -1,4 +1,4 @@
-# AI DevMini `2.5.0`
+# AI DevMini
 
 > **Local multi-LLM orchestrator**.
 
