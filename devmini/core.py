@@ -80,7 +80,7 @@ def safe(root,name):
     root=Path(root).resolve();name=str(name)
     if not name or '\\' in name or Path(name).is_absolute() or '..' in Path(name).parts:raise ValueError('Unsafe file path')
     p=(root/name).resolve()
-    if root not in p.parents or '.git' in p.relative_to(root).parts:raise ValueError('Unsafe file path')
+    if root not in p.parents or '.git' in [x.lower() for x in p.relative_to(root).parts]:raise ValueError('Unsafe file path')
     return p
 
 def log(n,text):
@@ -108,12 +108,16 @@ def validate_config(d):
         if not isinstance(e.get('roles',''),str) or not isinstance(e.get('models',''),str):raise ValueError('Invalid roles/models')
     for h in d['hosts']:
         if not isinstance(h,dict) or not all(isinstance(h.get(k),str) and h[k] for k in ('name','host','user')):raise ValueError('Invalid sandbox')
-        if not re.fullmatch(r'[A-Za-z0-9_.-]+',h['host']) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*',h['user']):raise ValueError('Unsafe sandbox host/user')
-        if not 1<=int(h.get('port',22))<=65535:raise ValueError('Invalid SSH port')
+        validate_host(h)
     for k,minimum in (('max_tasks',1),('max_fixes',0)):
         if not minimum<=int(d.get(k,DEFAULT[k]))<=100:raise ValueError('Invalid '+k)
     if 'projects_dir' in d:projects_root(d['projects_dir'])
     return d
+
+def validate_host(h):
+        if not all(isinstance(h.get(k),str) for k in ('host','user')) or not re.fullmatch(r'[A-Za-z0-9_.-]+',h['host']) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*',h['user']):raise ValueError('Unsafe sandbox host/user')
+        if h['host'].startswith('-'):raise ValueError('Unsafe sandbox host/user')
+        if not 1<=int(h.get('port',22))<=65535:raise ValueError('Invalid SSH port')
 
 def save_config(d):
     validate_config(d)
@@ -200,35 +204,49 @@ def context(n,query,limit=24000):
         chunks.append(block);shown.add(rel);size+=len(block)
     return head+'NOT SHOWN: '+', '.join(omitted)[:900]+'\n'+'\n'.join(chunks),shown
 
-def llm(n,role,system,prompt,ev,query=None):
+def clip(text,limit):
+    if len(text)<=limit:return text
+    mark='\n[... older text omitted ...]\n';head=limit//4
+    return text[:head]+mark+text[-max(1,limit-head-len(mark)):]
+def llm(n,role,system,prompt,ev,query=None,goal=None):
     conf=cfg();eps=conf['endpoints'];preferred=[e for e in eps if role in [x.strip() for x in e.get('roles','').split(',')]]
     order=preferred if conf.get('strict_roles') else preferred+[e for e in eps if e not in preferred]
     errors=[]
+    def failed(ep,ex):errors.append(f'{ep.get("name")}: {ex}');log(n,errors[-1])
     for ep in order:
         check(ev)
         try:
             options=models(ep)
-            if not options:continue
-            cap=max(2000,int(ep.get('chars',24000)));extra=(conf.get('prompts') or {}).get(role,'')
-            sys=system+'\n'+extra
-            text=prompt[:max(1000,(cap-len(sys))*3//5)]
-            shown=set()
+            # Without a selection, do not load every model on the server one after another.
+            if not ep.get('models','').strip():options=options[:3]
+            cap=max(2000,int(ep.get('chars',24000)));sys=system+'\n'+(conf.get('prompts') or {}).get(role,'')
+            room=max(1000,(cap-len(sys))*3//5);text=prompt
+            # Shorten the goal first, so that task and feedback survive.
+            if goal is not None:text='Goal: '+clip(goal,max(room//4,room-len(prompt)-7))+'\n'+prompt
+            if len(text)>room:log(n,f'Warning: prompt for {role} shortened from {len(text)} to {room} characters')
+            text=text[:room];shown=set()
             if query is not None:
                 files,shown=context(n,query,max(1000,cap-len(sys)-len(text)-100));text+='\n'+files
-            log(n,f'{role}: {ep["name"]} / {options[0]}')
-            emit(n,'start',role=role,endpoint=ep['name'],model=options[0])
-            try:answer=chat(ep,sys,text,options[0],ev,n)
-            except Exception as ex:
-                emit(n,'error',message=str(ex));raise
-            emit(n,'finish',role=role)
-            a=activity(n)
-            row={'time':time.time(),'role':role,'endpoint':ep['name'],'secs':time.time()-a['started'],'tokens':(a.get('chars',0)+a.get('think',0))//4,'used':len(sys)+len(text),'cap':cap}
-            with (directory(n)/'stats.jsonl').open('a',encoding='utf8') as f:f.write(json.dumps(row)+'\n')
-            answer=re.sub(r'<think>.*?</think>','',answer,flags=re.S).strip()
-            with (directory(n)/'answers.log').open('a',encoding='utf8') as f:f.write(f'\n## {role} {options[0]}\n{answer}\n')
-            return answer,shown
-        except InterruptedError:emit(n,'error',message='Stopped');raise
-        except Exception as e:errors.append(f'{ep.get("name")}: {e}');log(n,errors[-1])
+        except Exception as e:failed(ep,e);continue
+        for model in options:
+            check(ev)
+            try:
+                log(n,f'{role}: {ep["name"]} / {model}')
+                emit(n,'start',role=role,endpoint=ep['name'],model=model)
+                try:answer=chat(ep,sys,text,model,ev,n)
+                except Exception as ex:
+                    emit(n,'error',message=str(ex));raise
+                emit(n,'finish',role=role)
+                a=activity(n)
+                row={'time':time.time(),'role':role,'endpoint':ep['name'],'secs':time.time()-a['started'],'tokens':(a.get('chars',0)+a.get('think',0))//4,'used':len(sys)+len(text),'cap':cap}
+                with (directory(n)/'stats.jsonl').open('a',encoding='utf8') as f:f.write(json.dumps(row)+'\n')
+                answer=re.sub(r'<think>.*?</think>','',answer,flags=re.S).strip()
+                with (directory(n)/'answers.log').open('a',encoding='utf8') as f:f.write(f'\n## {role} {model}\n{answer}\n')
+                return answer,shown
+            except InterruptedError:raise
+            # Endpoint unreachable or timed out: go to the next endpoint.
+            except OSError as e:failed(ep,e);break
+            except Exception as e:failed(ep,e)
     raise RuntimeError('LLM unavailable: '+'; '.join(errors))
 
 BLOCK=re.compile(r'^=== (?:(FILE|EDIT): ([^\n]+?) ===[ \t]*\n(.*?)\n=== END ===|DELETE: ([^\n]+?) ===[ \t]*$|RENAME: ([^\n]+?) -> ([^\n]+?) ===[ \t]*$)',re.S|re.M)
@@ -251,6 +269,7 @@ def write_code(n,output,shown=None):
     matches=list(BLOCK.finditer(output))
     if not matches:raise ValueError('No valid file blocks')
     if re.search(r'^=== (FILE|EDIT|DELETE|RENAME):',BLOCK.sub('',output),re.M):raise ValueError('Malformed block')
+    if re.search(r'^=== END ===[ \t]*\r?$',BLOCK.sub('',output),re.M):raise ValueError('Stray === END === line: file content must not contain this marker line')
     root=workspace(n).resolve();changed={};actions=[]
     def resolve(rel):
         p=safe(root,rel.strip());return p,p.relative_to(root).as_posix()
@@ -315,18 +334,24 @@ def write_code(n,output,shown=None):
 def git_out(n,*args):
     root=workspace(n)
     if args[0]!='init' and not (root/'.git').exists():raise ValueError('Git repository missing')
-    p=subprocess.run(['git','-C',str(root),'-c','core.quotepath=false',*args],capture_output=True,text=True,timeout=30)
+    p=subprocess.run(['git','-C',str(root),'-c','core.quotepath=false',*args],capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=30)
     if p.returncode:raise ValueError(p.stderr.strip() or 'Git failed')
     return p.stdout
+def stage(n):
+    git_out(n,'add','-A')
+    # Also version files hidden by .gitignore (e.g. .env), but not dependency or cache folders.
+    skip={'__pycache__','node_modules','.venv'}
+    ignored=[f for f in git_out(n,'ls-files','-z','-o','-i','--exclude-standard').split('\0') if f and not skip&set(f.split('/'))]
+    for i in range(0,len(ignored),50):git_out(n,'add','-f','--',*[':(literal)'+f for f in ignored[i:i+50]])
 def snapshot(n,label):
     try:
         with lock:
             if not (workspace(n)/'.git').exists():
                 git_out(n,'init');git_out(n,'config','user.name','DevMini');git_out(n,'config','user.email','devmini@localhost')
-            git_out(n,'add','-A');git_out(n,'commit','--allow-empty','-m',label)
+            stage(n);git_out(n,'commit','--allow-empty','-m',label)
             commit=git_out(n,'rev-parse','HEAD').strip();p=read(state(n));memory=directory(n)/'memory.txt'
             records=read(directory(n)/'snapshots.json') if (directory(n)/'snapshots.json').exists() else {}
-            records[commit]={k:p.get(k) for k in ('goal','tasks','test','round','approved')}
+            records[commit]={k:p.get(k) for k in ('goal','tasks','test','test_source','round','approved')}
             records[commit]['memory']=memory.read_text(encoding='utf8') if memory.exists() else ''
             atomic(directory(n)/'snapshots.json',records)
             return True
@@ -339,7 +364,7 @@ def known(n,commit):
     if commit not in {h['id'] for h in history(n)}:raise ValueError('Unknown snapshot')
 def diff(n,commit):
     if commit=='working':
-        git_out(n,'add','-A');out=git_out(n,'diff','--cached','--no-color')
+        stage(n);out=git_out(n,'diff','--cached','--no-color')
     else:known(n,commit);out=git_out(n,'show','--format=','--no-color',commit)
     return out[:200000]
 def restore(n,commit):
@@ -359,7 +384,7 @@ def local_files(n):
     return {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and '.git' not in p.relative_to(root).parts}
 def run_cmd(args,timeout=240):
     try:
-        p=subprocess.run(args,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=timeout)
+        p=subprocess.run(args,stdin=subprocess.DEVNULL,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=timeout)
         return p.returncode,(p.stdout+p.stderr)[-7000:]
     except subprocess.TimeoutExpired:return 124,'Time limit exceeded'
 def remote_test(n,p,host,ev):
@@ -369,15 +394,21 @@ def remote_test(n,p,host,ev):
     dest='devmini-sandbox/'+slug(n)+'/run-'+uuid.uuid4().hex
     quoted=shlex.quote(dest)
     rc,out=run_cmd(['ssh',*opts,'-p',port,userhost,'mkdir -p -- '+quoted],30)
-    if rc:return False,'SSH: '+out
+    if rc:raise RuntimeError('Sandbox unavailable (SSH): '+out)
     try:
         check(ev)
-        rc,out=run_cmd(['scp','-r',*opts,'-P',port,str(workspace(n))+'/.',userhost+':'+dest+'/'],120)
-        if rc:return False,'SCP: '+out
+        with tempfile.TemporaryDirectory() as tmp:
+            upload=Path(tmp)/'upload'
+            shutil.copytree(workspace(n),upload,ignore=shutil.ignore_patterns('.git'),ignore_dangling_symlinks=True)
+            rc,out=run_cmd(['scp','-r',*opts,'-P',port,str(upload)+'/.',userhost+':'+dest+'/'],120)
+        if rc:raise RuntimeError('Sandbox upload failed (SCP): '+out)
         check(ev)
-        command='cd -- '+quoted+' && timeout 180 bash -c '+shlex.quote(p['test'])
+        command='cd -- '+quoted+' && timeout 180 bash -c '+shlex.quote(p['test'])+'; echo "devmini-rc=$?" >&2'
         rc,out=run_cmd(['ssh',*opts,'-p',port,userhost,command],210)
-        return rc==0,f'Exit {rc}\n{out}'
+        found=re.findall(r'devmini-rc=(\d+)',out)
+        if found:rc=int(found[-1])
+        elif rc!=124:raise RuntimeError('Sandbox connection lost: '+out)
+        return rc==0,f'Exit {rc}\n'+re.sub(r'devmini-rc=\d+\n?','',out)
     finally:
         # Directory name is internally generated; never accept user paths for deletion.
         rc,out=run_cmd(['ssh',*opts,'-p',port,userhost,'rm -rf -- '+quoted],30)
@@ -385,10 +416,10 @@ def remote_test(n,p,host,ev):
 def new_task(x):
     x=x if isinstance(x,dict) else {'text':x}
     return {'text':' '.join(str(x.get('text','')).split()),'files':[str(f) for f in x.get('files',[]) if str(f).strip()],'done':False}
-def code(n,prompt,query,ev):
+def code(n,prompt,query,ev,goal=None):
     error=''
     for attempt in range(3):
-        answer,shown=llm(n,'coder',CODER,prompt+error,ev,query)
+        answer,shown=llm(n,'coder',CODER,prompt+error,ev,query,goal)
         try:return write_code(n,answer,shown)
         except ValueError as e:
             log(n,f'Coder attempt {attempt+1}: {e}')
@@ -403,25 +434,26 @@ def pipeline(n,ev):
         persist('running');check(ev)
         if not p['tasks']:
             limit=int(cfg().get('max_tasks',6))
-            answer,_=llm(n,'planner','Return only JSON {"tasks":[{"text":"...","files":["..."]}],"test":"shell command"}. At most '+str(limit)+' tasks.',p['goal']+'\nExisting files: '+', '.join(sorted(local_files(n)))[:4000],ev,p['goal'])
+            answer,_=llm(n,'planner','Return only JSON {"tasks":[{"text":"...","files":["..."]}],"test":"shell command"}. The test must end on its own, need no input or running server, and use only files that exist or that your tasks create. Use an empty test if unsure. At most '+str(limit)+' tasks.','Existing files: '+', '.join(sorted(local_files(n)))[:4000],ev,p['goal'],p['goal'])
             match=re.search(r'\{.*\}',answer,re.S)
             if not match:raise ValueError('Planner returned no JSON')
             plan=json.loads(match.group());p['tasks']=[new_task(t) for t in plan['tasks'][:limit]]
             if not p['tasks']:raise ValueError('Empty plan')
-            p['test']=p.get('test') or str(plan.get('test',''));p['approved']=False;persist()
+            if not p.get('test'):p['test']=str(plan.get('test',''));p['test_source']='planner'
+            p['approved']=False;persist()
         if p.get('review_plan') and not p.get('approved'):persist('plan ready');return
         for i,task in enumerate(p['tasks']):
             if task['done']:continue
             check(ev)
             if not snapshot(n,'before task '+str(i+1)):raise RuntimeError('Cannot create safety snapshot')
-            brief='Goal: '+p['goal']+'\nTask: '+task['text']+'\nFiles: '+', '.join(task.get('files',[]))
-            focus=brief;base=brief
+            brief='Task: '+task['text']+'\nFiles: '+', '.join(task.get('files',[]))
+            focus='Goal: '+p['goal']+'\n'+brief;base=brief
             others='\n'.join('- '+t['text'] for j,t in enumerate(p['tasks']) if j!=i and not t['done'])
             scope='\nLater tasks (do not report their content as missing):\n'+others if others else ''
             for review_round in range(3):
-                code(n,brief,focus,ev)
+                code(n,brief,focus,ev,p['goal'])
                 changes=diff(n,'working')
-                review,_=llm(n,'reviewer','Inspect the actual diff and project context. Judge only the current task. Report only defects that break its requirements or make the code fail. Ignore cosmetics, optional improvements and work of later tasks. Reply exactly OK if there are no such defects, otherwise list them briefly.',brief+scope+'\nACTUAL DIFF:\n'+changes[:15000],ev,focus)
+                review,_=llm(n,'reviewer','Inspect the actual diff and project context. Judge only the current task. Report only defects that break its requirements or make the code fail. Ignore cosmetics, optional improvements and work of later tasks. Reply exactly OK if there are no such defects, otherwise list them briefly.',brief+scope+('\nNOTE: the diff is incomplete.' if len(changes)>15000 else '')+'\nACTUAL DIFF:\n'+changes[:15000],ev,focus,p['goal'])
                 if re.fullmatch(r'[\s*_`"\x27]*OK[\s*_`"\x27.!]*',review,re.I):break
                 if review_round==2:raise RuntimeError('Review failed after 3 rounds: '+review[:500])
                 brief=base+'\nFix these reviewer findings: '+review
@@ -430,13 +462,22 @@ def pipeline(n,ev):
             snapshot(n,'task '+str(i+1)+': '+task['text'][:60])
         host=next((h for h in cfg()['hosts'] if h['name']==p.get('host')),None)
         if not host or not p.get('test'):persist('done (untested)');return
+        previous=None
         while True:
             check(ev);ok,result=remote_test(n,p,host,ev);log(n,result)
             if ok:snapshot(n,'tests passed');persist('done');return
+            # An unconfirmed test may itself be wrong: do not keep rewriting code for it.
+            if p.get('test_source')!='user':
+                code_=result.split('\n',1)[0]
+                same=re.sub(r'run-[0-9a-f]{32}|\d+','#',result)
+                if code_ in ('Exit 124','Exit 126','Exit 127') or same==previous:
+                    log(n,'The planner test command looks broken (hangs, cannot run, or same failure again). Edit or clear the test command, then press Start.')
+                    persist('failed');return
+                previous=same
             if p['round']>=int(cfg().get('max_fixes',5)):persist('failed');return
             p['round']+=1;persist()
             if not snapshot(n,'before fix '+str(p['round'])):raise RuntimeError('Snapshot failed')
-            code(n,'Goal: '+p['goal']+'\nFix failed test:\n'+result,result,ev)
+            code(n,'Fix failed test:\n'+result,result,ev,p['goal'])
             snapshot(n,'fix '+str(p['round']))
     except InterruptedError:persist('stopped')
     except Exception as e:log(n,'ERROR: '+str(e));persist('error')
@@ -494,14 +535,24 @@ def approve_plan(n,tasks,test):
             m=re.search(r'\s*\[files:([^\]]*)\]$',t)
             parsed.append(new_task({'text':t[:m.start()],'files':[x.strip() for x in m.group(1).split(',')]} if m else t))
         if not parsed:raise ValueError('Empty plan')
-        p.update(tasks=parsed,test=str(test).strip(),approved=True,status='approved');save_project(n,p);start(n)
+        p.update(tasks=parsed,test=str(test).strip(),test_source='user',approved=True,status='approved');save_project(n,p);start(n)
+def set_test(n,test):
+    n=slug(n)
+    with lock:
+        if n in running:raise ValueError('Stop project first')
+        p=read(state(n));p.update(test=str(test).strip(),test_source='user',round=0)
+        if p.get('status')!='plan ready':p['status']='stopped'
+        save_project(n,p)
 def create(name,goal,host='',test='',review_plan=False,when=None):
     n=slug(name)
     if not n or not str(goal).strip() or state(n).exists():raise ValueError('Invalid name or goal')
+    if when is not None:
+        when=float(when)
+        if when and when<time.time()-60:raise ValueError('Start time in past')
     root=workspace(n);root.mkdir(parents=True)
     (root/'README.md').write_text('# '+name.strip()+'\n\n'+goal.strip()+'\n',encoding='utf8')
     (root/'.gitignore').write_text('__pycache__/\n*.pyc\n.venv/\nnode_modules/\n.env\n*.log\n',encoding='utf8')
-    save_project(n,{'goal':goal,'host':host,'test':test,'tasks':[],'round':0,'status':'new','created':time.time(),'review_plan':bool(review_plan)})
+    save_project(n,{'goal':goal,'host':host,'test':test,'test_source':'user' if test.strip() else '','tasks':[],'round':0,'status':'new','created':time.time(),'review_plan':bool(review_plan)})
     if when is None:start(n)
     else:schedule(n,when)
     return n

@@ -1,4 +1,4 @@
-import json,time,threading,webbrowser
+import json,shutil,time,threading,webbrowser
 from pathlib import Path
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from urllib.parse import urlparse,parse_qs
@@ -59,16 +59,18 @@ class Handler(BaseHTTPRequestHandler):
    elif route=='create':result={'n':c.create(d['name'],d['goal'],d.get('host',''),d.get('test',''),d.get('review_plan',False),d.get('when'))}
    elif route=='schedule':c.schedule(d['n'],d['when']);result={'ok':True}
    elif route=='start':c.start(d['n']);result={'ok':True}
+   elif route=='test':c.set_test(d['n'],d['test']);result={'ok':True}
    elif route=='stop':c.stop(d['n']);result={'ok':True}
    elif route=='change':
     n=c.slug(d['n'])
     if n in c.running:raise ValueError('Stop project first')
-    p=c.read(c.state(n));p['goal']+='\nChange: '+d['text'];p.update(tasks=[],round=0,approved=False);c.save_project(n,p);c.start(n);result={'ok':True}
+    p=c.read(c.state(n));p['goal']+='\nChange: '+d['text'];p.update(tasks=[],round=0,approved=False,test='' if p.get('test_source')!='user' else p.get('test',''));c.save_project(n,p);c.start(n);result={'ok':True}
    elif route=='config':c.save_config(d['config']);result={'ok':True}
    elif route=='check':
     item=d['item']
     if d['type']=='endpoints':result={'msg':'Connection OK: '+str(len(c.catalog(item)['models']))+' models'}
     else:
+     c.validate_host(item)
      rc,out=c.run_cmd(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10','-o','StrictHostKeyChecking=yes','-p',str(int(item['port'])),item['user']+'@'+item['host'],'echo OK; uname -a'],20)
      if rc:raise ValueError(out)
      result={'msg':'Connection OK\n'+out}
@@ -81,6 +83,7 @@ class Handler(BaseHTTPRequestHandler):
  def do_GET(self):self.handle_request()
  def do_POST(self):self.handle_request(True)
 def main():
+ if not shutil.which('git'):raise SystemExit('AI DevMini requires Git. Install it and make sure it is on PATH.')
  if not c.CONFIG.exists():c.atomic(c.CONFIG,c.DEFAULT)
  c.validate_config(c.cfg());c.projects_root().mkdir(parents=True,exist_ok=True)
  for f in c.projects_root().glob('*/project.json'):
@@ -90,4 +93,5 @@ def main():
   except (OSError,ValueError) as e:print('Resume error:',e)
  threading.Thread(target=c.scheduler,daemon=True).start()
  server=ThreadingHTTPServer(('127.0.0.1',8082),Handler)
- print('AI DevMini 2.5.0: http://127.0.0.1:8082');webbrowser.open('http://127.0.0.1:8082');server.serve_forever()
+ print('AI DevMini 2.5.3\nDashboard: http://127.0.0.1:8082 \n\nDO NOT CLOSE THIS CONSOLE WHEN RUNNING PROCESSES!');webbrowser.open('http://127.0.0.1:8082');server.serve_forever()
+ 

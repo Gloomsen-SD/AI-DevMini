@@ -1,0 +1,6 @@
+Task completed: Create index.html to structure the page and link the script.
+Task completed: Create script.js for the JavaScript logic.
+Task completed: Add basic HTML structure to index.html, including a div for the clock and linking script.js.
+Task completed: Implement the core logic in script.js: function to update time every second.
+Task completed: Add CSS styling (inline or internal) to index.html for better presentation, focusing on font size and centering.
+Task completed: Ensure the time display uses a monospace/digital-looking font style in CSS.
